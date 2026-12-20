@@ -13,11 +13,44 @@
 | 4. Доступ за іменем | Route53 hosted zone `testitsteptest.pp.ua`, alias A-записи (apex і `www`) на ALB | `terraform/dns.tf` |
 | AI-агент | read-only IAM-юзер `todoai-mcp-agent`, `.mcp.json` з AWS MCP-серверами для Claude Code, `CLAUDE.md` з чек-листом перевірки | `terraform/agent_iam.tf` |
 
+## Як це працює
+
+```mermaid
+flowchart TB
+  subgraph G1["1 · terraform apply: збірка Docker-образу → ECR"]
+    direction LR
+    TF["terraform apply<br/>твій ПК (PowerShell)"] -->|zip коду| SRC["S3<br/>код app/ у zip"]
+    SRC -->|завантажує код| BLD["EC2 todoai-image-builder<br/>docker build"]
+    BLD -->|docker push| ECR["ECR todoai<br/>тег = хеш коду"]
+  end
+  subgraph G2["2 · Запит користувача: домен → ALB → Auto Scaling"]
+    direction LR
+    USR["Браузер<br/>користувача"] -->|DNS-запит| R53["Route53<br/>testitsteptest.pp.ua<br/>alias A → ALB"]
+    R53 -->|alias A| ALB["ALB todoai-alb<br/>HTTP :80"]
+    ALB -->|HTTP :80| TG["Target group todoai-tg<br/>health check /health"]
+    TG -->|лише healthy| ASG["ASG todoai-asg<br/>2–4 × EC2 t3.micro<br/>docker: nginx"]
+    POL["Autoscaling policy<br/>CPU 50% + запити на інстанс"] -->|додає / прибирає EC2| ASG
+  end
+  subgraph G3["3 · Перевірка AI-агентом (Claude Code + MCP)"]
+    direction LR
+    CC["Claude Code<br/>чек-лист CLAUDE.md"] -->|викликає| MCP["MCP-сервер aws-api<br/>профіль todoai-agent<br/>лише читання"]
+    MCP -->|Describe / List| API["AWS API<br/>IAM todoai-mcp-agent<br/>(read-only)"]
+    API -->|стан ресурсів| REP["Звіт агента<br/>8/8 пунктів ✅"]
+  end
+  G1 -->|"ASG тягне образ з ECR (docker pull)"| G2
+  G2 ~~~ G3
+
+  classDef local fill:#eceff1,stroke:#607d8b,color:#1b1b1b
+  classDef aws fill:#dbeafe,stroke:#2563eb,color:#1b1b1b
+  class TF,USR,CC,MCP,REP local
+  class SRC,BLD,ECR,R53,ALB,TG,ASG,POL,API aws
 ```
- Користувач ──► testitsteptest.pp.ua (Route53) ──► ALB :80 ──► Target group ──► ASG (2–4 × EC2, docker)
-                                                                                  ▲
- terraform apply ──► S3 (zip коду) ──► EC2 builder (docker build) ──► ECR ──────────┘ (pull)
-```
+
+Сірі блоки — те, що працює поза AWS (твій ПК, браузер, Claude Code), сині — ресурси AWS, які створює Terraform.
+
+1. **`terraform apply`** пакує `app/` у zip, кладе в S3 і запускає одноразову EC2. Вона збирає Docker-образ, пушить його в ECR і сама видаляється.
+2. **Запит користувача**: Route53 віддає для `testitsteptest.pp.ua` адресу ALB, ALB шле запит лише на healthy інстанси ASG, а autoscaling policy тримає від 2 до 4 інстансів залежно від CPU і кількості запитів.
+3. **Перевірка**: Claude Code через MCP-сервер `aws-api` читає стан ресурсів від імені read-only юзера `todoai-mcp-agent` і звітує за чек-листом з `CLAUDE.md`.
 
 ## Підготовка (один раз)
 
