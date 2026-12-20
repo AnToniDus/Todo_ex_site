@@ -6,7 +6,7 @@
 
 | Крок завдання | Ресурси | Файл |
 |---|---|---|
-| 1. Docker image | multi-stage `Dockerfile` (node → nginx), збірка в **AWS CodeBuild** (локальний Docker не потрібен) | `Dockerfile`, `terraform/ecr_build.tf` |
+| 1. Docker image | multi-stage `app/Dockerfile` (node → nginx), збірка в **AWS CodeBuild** (локальний Docker не потрібен) | `app/Dockerfile`, `terraform/ecr_build.tf` |
 | 2. Push в Amazon ECR | ECR repo `todoai`, тег = хеш коду, lifecycle (5 останніх образів) | `terraform/ecr_build.tf` |
 | 3. Application Load Balancer | VPC (2 публічні підмережі в 2 AZ), ALB, target group (`/health`), listener :80 | `terraform/network.tf`, `terraform/alb.tf` |
 | 3a. Autoscaling policy | Launch template (Amazon Linux 2023 + docker), ASG 2–4 інстанси, target tracking по CPU 50% і по запитах на інстанс, rolling instance refresh | `terraform/asg.tf` |
@@ -69,6 +69,7 @@ terraform destroy
 ## Локальна розробка застосунку
 
 ```bash
+cd app
 npm install
 npm run dev
 ```

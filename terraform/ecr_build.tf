@@ -50,13 +50,7 @@ data "archive_file" "app" {
   type        = "zip"
   source_dir  = local.app_dir
   output_path = "${path.module}/.build/app.zip"
-  excludes = [
-    ".git", ".git/**",
-    "terraform", "terraform/**",
-    "node_modules", "node_modules/**",
-    "dist", "dist/**",
-    ".claude", ".claude/**",
-  ]
+  excludes    = ["node_modules", "dist"]
 }
 
 resource "aws_s3_object" "app_src" {

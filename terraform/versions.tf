@@ -36,12 +36,15 @@ locals {
   account_id = data.aws_caller_identity.current.account_id
   azs        = slice(data.aws_availability_zones.available.names, 0, 2)
 
-  # Application source lives in the repository root (one level above terraform/)
-  app_dir = abspath("${path.module}/..")
+  # Application source (Dockerfile + React app) lives in ../app
+  app_dir = abspath("${path.module}/../app")
 
-  # Files that affect the Docker image. Any change here -> new image tag -> rebuild -> rolling instance refresh.
-  app_files = sort(fileset(local.app_dir, "{src/**,Dockerfile,nginx.conf,.dockerignore,package.json,package-lock.json,index.html,vite.config.ts,tsconfig.json,tsconfig.node.json}"))
-  app_hash  = sha1(join("", [for f in local.app_files : filesha1("${local.app_dir}/${f}")]))
+  # Every file of the app except local build artifacts. Any change -> new image tag -> rebuild -> rolling instance refresh.
+  app_files = sort([
+    for f in fileset(local.app_dir, "**") : f
+    if !startswith(f, "node_modules/") && !startswith(f, "dist/")
+  ])
+  app_hash  = sha1(join("", [for f in local.app_files : "${f}:${filesha1("${local.app_dir}/${f}")}"]))
   image_tag = substr(local.app_hash, 0, 12)
 
   # Used to pick the right shell for the build script (PowerShell on Windows, bash elsewhere)
