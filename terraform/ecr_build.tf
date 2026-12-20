@@ -1,7 +1,10 @@
 # ---------------------------------------------------------------------------
-# 1-2. Docker image: built by AWS CodeBuild from this repo and pushed to ECR.
-#      No local Docker needed: Terraform zips the app, uploads it to S3,
-#      starts the build and waits until the image is in ECR.
+# 1-2. Docker image: built on a one-off EC2 "builder" instance and pushed to ECR.
+#      No local Docker needed: Terraform zips app/, uploads it to S3 and starts
+#      the builder from a launch template. The builder downloads the zip,
+#      runs `docker build`, pushes to ECR and terminates itself.
+#      The build script waits until the image tag appears in ECR.
+#      (CodeBuild is not used: new AWS accounts often have a CodeBuild quota of 0.)
 # ---------------------------------------------------------------------------
 
 resource "aws_ecr_repository" "app" {
@@ -64,33 +67,17 @@ resource "aws_s3_object" "app_src" {
   }
 }
 
-# --- CodeBuild --------------------------------------------------------------
+# --- Builder instance role: read source from S3, push to ECR ---------------
 
-data "aws_iam_policy_document" "codebuild_assume" {
-  statement {
-    actions = ["sts:AssumeRole"]
-    principals {
-      type        = "Service"
-      identifiers = ["codebuild.amazonaws.com"]
-    }
-  }
+resource "aws_iam_role" "builder" {
+  name               = "${local.name}-builder-role"
+  assume_role_policy = data.aws_iam_policy_document.ec2_assume.json
 }
 
-resource "aws_iam_role" "codebuild" {
-  name               = "${local.name}-codebuild-role"
-  assume_role_policy = data.aws_iam_policy_document.codebuild_assume.json
-}
-
-data "aws_iam_policy_document" "codebuild" {
-  statement {
-    sid       = "Logs"
-    actions   = ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"]
-    resources = ["*"]
-  }
-
+data "aws_iam_policy_document" "builder" {
   statement {
     sid       = "ReadSource"
-    actions   = ["s3:GetObject", "s3:GetObjectVersion", "s3:GetBucketLocation", "s3:ListBucket"]
+    actions   = ["s3:GetObject", "s3:ListBucket"]
     resources = [aws_s3_bucket.build_src.arn, "${aws_s3_bucket.build_src.arn}/*"]
   }
 
@@ -115,84 +102,111 @@ data "aws_iam_policy_document" "codebuild" {
   }
 }
 
-resource "aws_iam_role_policy" "codebuild" {
-  name   = "${local.name}-codebuild"
-  role   = aws_iam_role.codebuild.id
-  policy = data.aws_iam_policy_document.codebuild.json
+resource "aws_iam_role_policy" "builder" {
+  name   = "${local.name}-builder"
+  role   = aws_iam_role.builder.id
+  policy = data.aws_iam_policy_document.builder.json
 }
 
-resource "aws_codebuild_project" "image" {
-  name          = "${local.name}-image-build"
-  description   = "Builds the ToDoAI Docker image and pushes it to ECR"
-  service_role  = aws_iam_role.codebuild.arn
-  build_timeout = 20
-
-  artifacts {
-    type = "NO_ARTIFACTS"
-  }
-
-  environment {
-    compute_type    = "BUILD_GENERAL1_SMALL"
-    image           = "aws/codebuild/amazonlinux-x86_64-standard:5.0"
-    type            = "LINUX_CONTAINER"
-    privileged_mode = true # required for docker build
-
-    environment_variable {
-      name  = "REPO_URL"
-      value = aws_ecr_repository.app.repository_url
-    }
-    environment_variable {
-      name  = "ECR_REGISTRY"
-      value = split("/", aws_ecr_repository.app.repository_url)[0]
-    }
-    environment_variable {
-      name  = "IMAGE_TAG"
-      value = local.image_tag
-    }
-  }
-
-  source {
-    type      = "S3"
-    location  = "${aws_s3_bucket.build_src.id}/${aws_s3_object.app_src.key}"
-    buildspec = <<-YAML
-      version: 0.2
-      phases:
-        pre_build:
-          commands:
-            - echo "Logging in to $ECR_REGISTRY"
-            - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $ECR_REGISTRY
-        build:
-          commands:
-            - echo "Building $REPO_URL:$IMAGE_TAG"
-            - docker build -t $REPO_URL:$IMAGE_TAG -t $REPO_URL:latest .
-            - docker push $REPO_URL:$IMAGE_TAG
-            - docker push $REPO_URL:latest
-    YAML
-  }
-
-  logs_config {
-    cloudwatch_logs {
-      group_name = "/codebuild/${local.name}-image-build"
-    }
-  }
-
-  depends_on = [aws_iam_role_policy.codebuild]
+resource "aws_iam_instance_profile" "builder" {
+  name = "${local.name}-builder-profile"
+  role = aws_iam_role.builder.name
 }
 
-# Starts the build and waits for SUCCEEDED. Re-runs only when the app code changes.
+resource "aws_security_group" "builder" {
+  name        = "${local.name}-builder-sg"
+  description = "Image builder: outbound only"
+  vpc_id      = aws_vpc.this.id
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = { Name = "${local.name}-builder-sg" }
+}
+
+# --- Builder launch template ---------------------------------------------------
+
+locals {
+  builder_user_data = <<-EOT
+    #!/bin/bash
+    set -euxo pipefail
+    # Always power off at the end (success or failure) -> instance is terminated
+    trap 'sleep 30; shutdown -h now' EXIT
+
+    # t3.micro has 1 GB RAM: add swap for npm ci / vite build
+    fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+
+    dnf install -y docker unzip
+    systemctl start docker
+
+    mkdir -p /build && cd /build
+    aws s3 cp "s3://${aws_s3_bucket.build_src.id}/${aws_s3_object.app_src.key}" app.zip --region ${var.region}
+    unzip -q app.zip
+
+    REGISTRY="${split("/", aws_ecr_repository.app.repository_url)[0]}"
+    REPO="${aws_ecr_repository.app.repository_url}"
+    aws ecr get-login-password --region ${var.region} | docker login --username AWS --password-stdin "$REGISTRY"
+
+    docker build -t "$REPO:${local.image_tag}" -t "$REPO:latest" .
+    docker push "$REPO:${local.image_tag}"
+    docker push "$REPO:latest"
+    echo "BUILD_OK ${local.image_tag}"
+  EOT
+}
+
+resource "aws_launch_template" "builder" {
+  name_prefix                          = "${local.name}-builder-"
+  image_id                             = data.aws_ami.al2023.id
+  instance_type                        = var.instance_type
+  instance_initiated_shutdown_behavior = "terminate"
+  user_data                            = base64encode(local.builder_user_data)
+
+  iam_instance_profile {
+    arn = aws_iam_instance_profile.builder.arn
+  }
+
+  network_interfaces {
+    subnet_id                   = aws_subnet.public[0].id
+    associate_public_ip_address = true
+    security_groups             = [aws_security_group.builder.id]
+    delete_on_termination       = true
+  }
+
+  metadata_options {
+    http_endpoint = "enabled"
+    http_tokens   = "required"
+  }
+
+  tag_specifications {
+    resource_type = "instance"
+    tags = {
+      Name     = "${local.name}-image-builder"
+      ImageTag = local.image_tag
+    }
+  }
+
+  depends_on = [aws_iam_role_policy.builder, aws_route_table_association.public]
+}
+
+# Starts the builder and waits until the image tag is in ECR. Re-runs only when the app code changes.
 resource "terraform_data" "image_build" {
-  triggers_replace = [local.image_tag, aws_codebuild_project.image.arn]
+  triggers_replace = [local.image_tag]
 
   provisioner "local-exec" {
     interpreter = local.is_windows ? ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"] : ["/bin/bash"]
     command     = local.is_windows ? "${path.module}/scripts/build.ps1" : "${path.module}/scripts/build.sh"
 
     environment = {
-      AWS_PROFILE     = var.aws_profile
-      AWS_REGION      = var.region
-      PROJECT         = aws_codebuild_project.image.name
-      SOURCE_LOCATION = "${aws_s3_bucket.build_src.id}/${aws_s3_object.app_src.key}"
-      IMAGE_TAG       = local.image_tag
+      AWS_PROFILE        = var.aws_profile
+      AWS_REGION         = var.region
+      REPO_NAME          = aws_ecr_repository.app.name
+      IMAGE_TAG          = local.image_tag
+      BUILDER_LT_ID      = aws_launch_template.builder.id
+      BUILDER_LT_VERSION = tostring(aws_launch_template.builder.latest_version)
     }
   }
 }
